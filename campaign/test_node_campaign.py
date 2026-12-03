@@ -24,6 +24,23 @@ class PackedCampaignTests(unittest.TestCase):
         for bad in ['0','82','2,2','1,,2']:
             with self.assertRaises(ValueError): node.parse_ids(bad)
 
+    def test_packed_memory_budget(self):
+        node.validate_packing(24,1,6,24,1,180*1024)
+        node.validate_packing(34,1,4,34,1,180*1024)
+        with self.assertRaises(ValueError): node.validate_packing(24,1,12,24,1,180*1024)
+        with self.assertRaises(ValueError): node.validate_packing(25,1,6,24,1,180*1024)
+        with self.assertRaises(ValueError): node.validate_packing(24,4,6,24,1,180*1024)
+
+    def test_resource_report_parsing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/'usage'
+            path.write_text('User time (seconds): 10.25\nSystem time (seconds): 1.5\n'
+                            'Percent of CPU this job got: 97%\nMaximum resident set size (kbytes): 123456\n')
+            usage=node.read_resources(path)
+            self.assertEqual(usage['user_cpu_seconds'],10.25)
+            self.assertEqual(usage['cpu_percent'],97)
+            self.assertEqual(usage['max_rss_kib'],123456)
+
     def test_selection_of_current_campaign(self):
         complete=set(range(1,45)) | {53,61,81}
         rows=[{'id':i} for i in range(1,82)]
@@ -74,13 +91,15 @@ class PackedCampaignTests(unittest.TestCase):
             (root/'locks').mkdir(); logs=root/'logs'; logs.mkdir()
             source=root/'input.mat'; source.write_bytes(b'input')
             from argparse import Namespace
-            args=Namespace(run=root,action='audit',threads=4,target=1,extras=1)
+            args=Namespace(run=root,action='audit',threads=4,target=1,extras=1,step_memory_gb=12)
             row={'id':45,'input':str(source),'sha256':grid.sha256(source)}
             with patch.object(node,'inside',side_effect=lambda p,r:p), \
                     patch.object(node.subprocess,'call',return_value=0) as call:
                 result=node.worker(row,args,logs,'new','old')
                 self.assertEqual(result['exit_code'],0)
                 self.assertIn('audit_saved_point',call.call_args[0][0][-1])
+                self.assertIn('--mem=12G',call.call_args[0][0])
+                self.assertIn('/usr/bin/time',call.call_args[0][0])
                 self.assertEqual(config.read_text(),'existing')
 
 

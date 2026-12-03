@@ -44,12 +44,35 @@ def select(rows, run, kind):
     return result
 
 
+def validate_packing(workers, threads, memory_gb, ntasks, cpus_per_task, memory_mb):
+    if (workers < 1 or workers > ntasks or threads < 1 or threads > cpus_per_task or memory_gb < 1):
+        raise ValueError('Workers, threads or step memory exceed/violate the allocation')
+    if memory_mb and workers*memory_gb*1024 > memory_mb:
+        raise ValueError('Concurrent srun memory requests exceed node allocation')
+
+
+def read_resources(path):
+    values = {}
+    if not path.is_file(): return values
+    keys = {'User time (seconds)':'user_cpu_seconds', 'System time (seconds)':'system_cpu_seconds',
+            'Maximum resident set size (kbytes)':'max_rss_kib',
+            'Percent of CPU this job got':'cpu_percent'}
+    for line in path.read_text(encoding='utf-8').splitlines():
+        if ': ' not in line: continue
+        key, value = line.strip().split(': ', 1)
+        if key in keys:
+            try: values[keys[key]] = float(value.rstrip('%'))
+            except ValueError: pass
+    return values
+
+
 def worker(row, args, folder, launcher_revision, engine_revision):
     point_id = row['id']
     state_dir = args.run/'points'/'{:03d}'.format(point_id)
     if args.action == 'run': state_dir.mkdir(parents=True,exist_ok=True)
     stdout = folder/'point_{:03d}.out'.format(point_id)
     stderr = folder/'point_{:03d}.err'.format(point_id)
+    resources = folder/'point_{:03d}.resources'.format(point_id)
     # Lock semantics match the original wrapper; audit also refuses concurrent writers.
     import fcntl
     with (args.run/'locks'/'{}.lock'.format(point_id)).open('a') as lock:
@@ -63,8 +86,10 @@ def worker(row, args, folder, launcher_revision, engine_revision):
         env.update(CAMPAIGN_RUN=str(args.run), CAMPAIGN_ID=str(point_id),
                    CAMPAIGN_MODE='run', CAMPAIGN_TARGET=str(args.target),
                    CAMPAIGN_EXTRAS=str(args.extras), CAMPAIGN_REVISION=engine_revision,
-                   CAMPAIGN_AUDIT_DIR=str(folder), OMP_NUM_THREADS=str(args.threads),
-                   MKL_NUM_THREADS=str(args.threads), OPENBLAS_NUM_THREADS=str(args.threads))
+                   CAMPAIGN_AUDIT_DIR=str(folder),
+                   CAMPAIGN_CHECK_ARCHIVE='1' if args.action=='reference-test' else '0',
+                   OMP_NUM_THREADS=str(args.threads),
+                   MKL_NUM_THREADS=str(args.threads), OPENBLAS_NUM_THREADS=str(args.threads), LC_ALL='C')
         if args.action == 'run':
             config = {'engine_revision':engine_revision,'matlab_module':env.get('MATLAB_MODULE',''),
                       'threads_per_process':args.threads,'extras':args.extras,
@@ -82,26 +107,30 @@ def worker(row, args, folder, launcher_revision, engine_revision):
                 with config_file.open('x',encoding='utf-8') as output:
                     json.dump(config,output,indent=2)
         entry = {'audit':'audit_saved_point','run':'run_hourly_simulation',
-                 'thread-test':'check_thread_equivalence'}[args.action]
+                 'thread-test':'check_thread_equivalence',
+                 'reference-test':'check_thread_equivalence'}[args.action]
         command = ['srun','--exclusive','--exact','--nodes=1','--ntasks=1',
-                   '--cpus-per-task='+str(args.threads),'--mem=12G','--cpu-bind=cores',
+                   '--cpus-per-task='+str(args.threads),'--mem={}G'.format(args.step_memory_gb),'--cpu-bind=cores',
+                   '/usr/bin/time','-v','-o',str(resources),
                    'matlab','-batch',"maxNumCompThreads({}); addpath('campaign'); {};".format(args.threads,entry)]
         started = time.time()
         with stdout.open('w') as out, stderr.open('w') as err:
             code = subprocess.call(command,env=env,stdout=out,stderr=err,pass_fds=(lock.fileno(),))
         return {'id':point_id,'exit_code':code,'elapsed_seconds':time.time()-started,
-                'launcher_revision':launcher_revision,'engine_revision':engine_revision}
+                'launcher_revision':launcher_revision,'engine_revision':engine_revision,
+                'resources':read_resources(resources)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=['select','audit','thread-test','run'])
+    parser.add_argument('action',choices=['select','audit','thread-test','reference-test','run'])
     parser.add_argument('--run',type=Path,required=True)
     parser.add_argument('--selection',choices=['complete','remaining'])
     parser.add_argument('--ids',type=parse_ids)
     parser.add_argument('--limit',type=int)
     parser.add_argument('--workers',type=int,default=12)
     parser.add_argument('--threads',type=int,default=4)
+    parser.add_argument('--step-memory-gb',type=int,default=12)
     parser.add_argument('--target',type=int,default=1)
     parser.add_argument('--extras',type=int,choices=[0,1],default=1)
     parser.add_argument('--engine-revision',default='')
@@ -121,14 +150,20 @@ def main():
         return
     if not os.environ.get('SLURM_JOB_ID') or int(os.environ.get('SLURM_JOB_NUM_NODES','0')) != 1:
         parser.error('Run inside a one-node SLURM allocation using submit_packed.sbatch')
-    if (args.workers < 1 or args.workers > int(os.environ.get('SLURM_NTASKS','0')) or
-            args.threads < 1 or args.threads > int(os.environ.get('SLURM_CPUS_PER_TASK','0')) or
-            args.target not in range(1,13)):
-        parser.error('Workers/threads exceed allocation, or invalid target')
+    try:
+        validate_packing(args.workers,args.threads,args.step_memory_gb,
+                         int(os.environ.get('SLURM_NTASKS','0')),
+                         int(os.environ.get('SLURM_CPUS_PER_TASK','0')),
+                         int(os.environ.get('SLURM_MEM_PER_NODE','0')))
+    except ValueError as error:
+        parser.error(str(error))
+    if args.target not in range(1,13): parser.error('Invalid target hour')
+    if args.action in ('run','reference-test') and args.threads != 1:
+        parser.error('This campaign failed exact 1/4-thread equivalence; production and reference-test require --threads=1')
     if git('status','--porcelain','--untracked-files=no'):
         parser.error('Commit tracked modifications before submitting')
     current,engine = compatible_engine(args.engine_revision)
-    ids = args.ids if args.ids else select(rows,args.run,'complete' if args.action=='audit' else 'remaining')
+    ids = args.ids if args.ids else select(rows,args.run,'complete' if args.action in ('audit','reference-test') else 'remaining')
     if args.limit is not None:
         if args.limit < 1: parser.error('--limit must be positive')
         ids=ids[:args.limit]
@@ -139,7 +174,8 @@ def main():
     (folder/'launch.json').write_text(json.dumps({
         'ids':ids,'action':args.action,'workers':args.workers,'threads':args.threads,
         'target':args.target,'launcher_revision':current,'engine_revision':engine,
-        'thread_settings_note':'Pilot must verify thread-count equivalence before production.'},indent=2),encoding='utf-8')
+        'step_memory_gb':args.step_memory_gb,
+        'thread_settings_note':'Production uses one thread after failed exact 1/4-thread equivalence.'},indent=2),encoding='utf-8')
     print('LAUNCH: {} points={}, workers={}, threads={}, reports={}'.format(args.action,ids,args.workers,args.threads,folder),flush=True)
     results=[]
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
